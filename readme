@@ -1,0 +1,312 @@
+# Job Pipeline
+
+An automated job search and application pipeline. Collects job postings from Greenhouse, Lever, and LinkedIn, scores them against your resume using an LLM, and automates form submission for the best matches. A local dashboard tracks everything.
+
+---
+
+## How It Works
+
+```
+8am daily
+    │
+    ├── Collect    →  Greenhouse API + Lever API + LinkedIn (Jobspy)
+    │
+    ├── Deduplicate →  Skip anything already in the database
+    │
+    ├── Score      →  LLM scores each job against your resume (0–100)
+    │
+    ├── Filter     →  Only keep jobs above your score threshold
+    │
+    ├── Notify     →  Email you a shortlist for review
+    │
+    ├── Apply      →  Playwright fills and submits approved applications
+    │
+    └── Track      →  Everything saved to SQLite, visible in dashboard
+```
+
+---
+
+## Project Structure
+
+```
+job-pipeline/
+│
+├── main.py                   # Orchestrator — runs the full pipeline in order
+├── server.py                 # Local Flask server — serves DB data to dashboard
+├── config.py                 # All settings in one place (companies, thresholds)
+├── requirements.txt          # Python dependencies
+├── .env                      # API keys — never committed to GitHub
+├── Dockerfile                # Container recipe
+├── docker-compose.yml        # Container runtime config
+│
+├── collectors/               # Data ingestion — one file per source
+│   ├── greenhouse.py         # Hits Greenhouse public API
+│   ├── lever.py              # Hits Lever public API
+│   └── linkedin.py           # Uses Jobspy to scrape LinkedIn
+│
+├── processors/               # Data cleaning and enrichment
+│   ├── normalizer.py         # Converts all sources to a consistent schema
+│   ├── deduplicator.py       # Checks incoming jobs against the database
+│   └── scorer.py             # LLM scores each job against your resume
+│
+├── applicator/               # Application automation
+│   ├── form_filler.py        # Playwright fills standard fields
+│   ├── question_answerer.py  # LLM answers custom application questions
+│   └── submitter.py          # Verifies form, submits, saves screenshot
+│
+├── storage/
+│   └── database.py           # All SQLite operations — single source of truth
+│
+├── notifications/
+│   └── emailer.py            # Daily digest email with shortlist
+│
+├── data/
+│   ├── resume.pdf            # Your resume — uploaded to applications
+│   ├── resume.txt            # Plain text version for LLM scoring
+│   └── profile.json          # Your personal info for form filling
+│
+├── screenshots/              # Pre-submit screenshots (gitignored)
+└── logs/                     # Pipeline run logs (gitignored)
+```
+
+---
+
+## Data Flow
+
+### Sources
+
+| Source | Method | Cost | Reliability |
+|--------|--------|------|-------------|
+| Greenhouse | Public API | Free | Very high |
+| Lever | Public API | Free | Very high |
+| LinkedIn | Jobspy (internal API) | Free | Medium |
+
+Greenhouse and Lever are the primary sources. Both expose clean public APIs that return structured JSON with real application URLs. LinkedIn fills the gaps — companies not on either ATS system.
+
+### Why Greenhouse and Lever First
+
+Most tech companies host their job boards on one of these two platforms. Their public APIs return clean, structured data including the real application URL, job ID, and full description — no scraping needed. LinkedIn is used as a fallback for companies with custom job boards.
+
+### Deduplication
+
+Every job has an `ats_id` — the unique ID assigned by Greenhouse or Lever. Before inserting any job, the pipeline checks if that ID already exists in the database. Duplicates are silently skipped. For LinkedIn jobs without a clean ATS ID, a fallback ID is generated from company + title + date.
+
+---
+
+## The Database
+
+SQLite — a single file at `data/jobs.db`. No server, no setup. Just a file your pipeline writes to and your dashboard reads from.
+
+### Schema
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | INTEGER | Internal auto-increment ID |
+| `ats_id` | TEXT UNIQUE | Greenhouse/Lever job ID — deduplication key |
+| `source` | TEXT | greenhouse / lever / linkedin |
+| `title` | TEXT | Job title |
+| `company` | TEXT | Company name |
+| `location` | TEXT | Job location |
+| `description` | TEXT | Full job description |
+| `job_type` | TEXT | fulltime / contract / parttime |
+| `url` | TEXT | Real application URL |
+| `linkedin_url` | TEXT | LinkedIn wrapper URL if different |
+| `score` | INTEGER | LLM fit score 0–100 |
+| `score_reason` | TEXT | Why the LLM gave that score |
+| `status` | TEXT | new / applied / interview / rejected / offer |
+| `date_found` | TEXT | When the pipeline found it (YYYY-MM-DD) |
+| `date_posted` | TEXT | When the company posted it |
+| `date_applied` | TEXT | When we submitted the application |
+| `notes` | TEXT | Your personal notes |
+| `custom_answers` | TEXT | JSON of LLM answers to form questions |
+| `screenshot_path` | TEXT | Path to pre-submit screenshot |
+
+---
+
+## Configuration
+
+All pipeline settings live in `config.py`:
+
+```python
+# Companies to monitor directly via Greenhouse/Lever
+GREENHOUSE_COMPANIES = ["doordash", "stripe", "figma", "linear", "notion"]
+LEVER_COMPANIES      = ["vercel", "retool"]
+
+# LinkedIn search
+LINKEDIN_SEARCH_TERM = "software engineer"
+LINKEDIN_LOCATION    = "San Francisco, CA"
+LINKEDIN_RESULTS     = 50
+
+# Scoring
+MIN_FIT_SCORE = 75        # only apply to jobs scoring above this
+
+# How far back to look
+DAYS_LOOKBACK = 2
+
+# Set to False to review before any applications are submitted
+APPLY_AUTOMATICALLY = False
+```
+
+---
+
+## Application Automation
+
+Playwright automates form submission for Greenhouse and Lever applications.
+
+### How It Works
+
+```
+Navigate to application URL
+        │
+Fill standard fields        ← name, email, phone, resume upload
+        │
+Extract custom questions    ← reads the form dynamically
+        │
+LLM answers questions       ← using your resume and profile.json
+        │
+Take screenshot             ← saved to screenshots/ before submitting
+        │
+Verify no empty required    ← catches errors before submission
+fields
+        │
+Submit
+        │
+Update DB status → applied
+```
+
+### Your Profile
+
+`data/profile.json` stores your personal info used to fill standard fields:
+
+```json
+{
+  "first_name": "Your Name",
+  "last_name": "Your Last Name",
+  "email": "you@email.com",
+  "phone": "555-0100",
+  "linkedin_url": "linkedin.com/in/yourprofile",
+  "github_url": "github.com/yourusername",
+  "location": "San Francisco, CA",
+  "work_auth": "Yes",
+  "requires_sponsorship": "No"
+}
+```
+
+---
+
+## Dashboard
+
+A local HTML file (`dashboard.html`) served via `server.py` on `localhost:5000`.
+
+Features:
+- List view and pipeline (kanban) view
+- Filter by status — new, applied, interviewing, rejected
+- Search by title, company, or location
+- Sort by date, fit score, or company
+- Update job status inline
+- Direct link to application URL
+- Add jobs manually
+
+To run the dashboard:
+```bash
+source venv/bin/activate
+python server.py
+# open dashboard.html in your browser
+```
+
+---
+
+## Setup
+
+### Prerequisites
+
+- Python 3.11+
+- Git
+- Docker Desktop (for scheduled runs — optional during development)
+
+### Install
+
+```bash
+# Clone the repo
+git clone git@github.com:YOURUSERNAME/job-pipeline.git
+cd job-pipeline
+
+# Create and activate virtual environment
+python3 -m venv venv
+source venv/bin/activate
+
+# Install dependencies
+pip install -r requirements.txt
+
+# Install Playwright browsers
+playwright install chromium
+
+# Copy and fill in your environment variables
+cp .env.example .env
+
+# Initialize the database
+python3 storage/database.py
+
+# Add your resume
+cp /path/to/resume.pdf data/resume.pdf
+
+# Fill in your profile
+nano data/profile.json
+```
+
+### Environment Variables
+
+```bash
+# .env
+ANTHROPIC_API_KEY=sk-ant-...
+EMAIL_ADDRESS=you@gmail.com
+EMAIL_PASSWORD=your-app-password
+```
+
+---
+
+## Running the Pipeline
+
+```bash
+# Manual run
+source venv/bin/activate
+python main.py
+
+# Scheduled — runs every day at 8am via cron
+# Add to crontab (crontab -e):
+0 8 * * * /path/to/job-pipeline/venv/bin/python /path/to/job-pipeline/main.py
+```
+
+---
+
+## Build Status
+
+| Component | Status |
+|-----------|--------|
+| `storage/database.py` | ✅ Complete |
+| `collectors/greenhouse.py` | 🔧 In progress |
+| `collectors/lever.py` | ⏳ Pending |
+| `collectors/linkedin.py` | ⏳ Pending |
+| `processors/normalizer.py` | ⏳ Pending |
+| `processors/deduplicator.py` | ⏳ Pending |
+| `processors/scorer.py` | ⏳ Pending |
+| `applicator/` | ⏳ Pending |
+| `server.py` | ⏳ Pending |
+| `notifications/emailer.py` | ⏳ Pending |
+| Dashboard | ✅ Complete |
+
+---
+
+## Key Decisions
+
+**Why SQLite over Postgres?**
+Single user, single machine, runs once a day. SQLite is a file — zero setup, zero maintenance, works everywhere. The whole database is one file you can inspect, copy, or delete.
+
+**Why Greenhouse/Lever over scraping everything?**
+Both platforms expose public APIs that return clean structured data including real application URLs. No scraping, no fragile selectors, no anti-bot systems. Covers the majority of tech companies.
+
+**Why not fully automate everything?**
+The pipeline includes a human review checkpoint before submitting applications. Automated mass applying gets accounts flagged by ATS systems and produces worse outcomes than a smaller number of targeted, thoughtful applications. The pipeline's value is in discovery and filtering — not replacing judgment.
+
+**Why local over cloud?**
+This is a personal tool running once a day. A laptop cron job or local Docker container is simpler, cheaper, and easier to debug than cloud infrastructure. Cloud deployment is a straightforward upgrade path when needed.
